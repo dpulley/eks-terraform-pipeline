@@ -1,0 +1,33 @@
+spring:
+  application:
+    name: hello
+  lifecycle:
+    # After SIGTERM, how long in-flight requests get to finish. It has to fit
+    # inside the pod's terminationGracePeriodSeconds minus the preStop sleep.
+    # The timing is laid out in k8s/hello/templates/deployment.yaml.
+    timeout-per-shutdown-phase: 20s
+
+server:
+  port: 8080
+  # The default since Spring Boot 3.4. Stated so the behavior is visible:
+  # stop accepting new requests, finish the ones in flight, then exit.
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+        # Also serve /livez and /readyz on the main port. A probe on the
+        # port that takes real traffic fails when that port stops answering.
+        add-additional-paths: true
+
+greeting:
+  # SSM parameter to read at startup. Empty means use default-message, which
+  # is how tests and local runs work without AWS.
+  ssm-parameter: ${GREETING_SSM_PARAMETER:}
+  default-message: Hello from a local run. No AWS call was made.

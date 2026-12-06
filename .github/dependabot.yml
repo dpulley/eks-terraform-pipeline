@@ -1,0 +1,35 @@
+# Monthly, grouped update PRs for every pinned dependency: action SHAs, Maven
+# dependencies, base image digests, and Terraform providers and modules. Each
+# PR runs the full CI before anything merges.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: maven
+    directory: /app
+    schedule:
+      interval: monthly
+    groups:
+      maven:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /app
+    schedule:
+      interval: monthly
+
+  - package-ecosystem: terraform
+    directories:
+      - /infra/bootstrap
+      - /infra/cluster
+    schedule:
+      interval: monthly
+    groups:
+      terraform:
+        patterns: ["*"]

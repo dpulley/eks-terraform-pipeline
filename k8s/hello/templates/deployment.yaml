@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "hello.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "hello.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Start a new pod and wait for it to be ready before stopping an old one,
+      # so serving capacity never drops during a rollout.
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "hello.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      # The app never calls the Kubernetes API, so it gets no API token.
+      # IRSA mounts its own, separate token for AWS.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Prefer one replica per zone, so losing a zone leaves one running.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "hello.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: hello
+          image: "{{ required "image.repository is required" .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: AWS_REGION
+              value: {{ .Values.aws.region | quote }}
+            - name: GREETING_SSM_PARAMETER
+              value: {{ .Values.greeting.ssmParameter | quote }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # Up to 2 minutes (24 x 5s) for the JVM to start. Liveness checks do
+          # not begin until this passes, so a slow start is not mistaken for a
+          # hung process.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          # Liveness only asks whether the process is healthy. It never checks
+          # downstream dependencies, or an SSM outage would restart every pod.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # The Service only routes to pods that pass this check.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # What happens when the pod is deleted (a rollout, a node drain):
+            #   t=0   Pod marked Terminating. Its removal from the Service's
+            #         endpoints starts spreading to every node, and this
+            #         preStop hook starts. Requests can still arrive.
+            #   t=5   Hook done. The kubelet sends SIGTERM to PID 1, the JVM.
+            #         Spring stops accepting new work and lets in-flight
+            #         requests finish, for up to 20 seconds.
+            #   t=30  SIGKILL if anything is still running. 5 + 20 = 25,
+            #         which leaves 5 seconds of margin.
+            # The sleep is the kubelet's built-in sleep action. An
+            # `exec: [sleep, "5"]` hook would fail: distroless images have no
+            # sleep binary, and no shell to find one with.
+            preStop:
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Tomcat needs a writable temp directory. Everything else in the
+            # container filesystem is read-only.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

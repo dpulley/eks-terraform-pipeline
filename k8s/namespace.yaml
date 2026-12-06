@@ -1,0 +1,14 @@
+# Applied once per cluster, by you as cluster admin, not by CI:
+#   kubectl apply -f k8s/namespace.yaml
+# The CI deploy role can manage what is inside this namespace but cannot
+# create namespaces. So the namespace, and the security policy on it, stays an
+# admin decision that a deploy cannot loosen.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hello
+  labels:
+    # Pod Security Admission rejects any pod in this namespace that does not
+    # meet the "restricted" standard: runs as non-root, cannot escalate
+    # privileges, drops all Linux capabilities, and uses a seccomp profile.
+    pod-security.kubernetes.io/enforce: restricted

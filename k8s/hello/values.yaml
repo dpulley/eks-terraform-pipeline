@@ -1,0 +1,39 @@
+replicaCount: 2
+
+image:
+  # Set by the deploy workflow:
+  #   <account>.dkr.ecr.<region>.amazonaws.com/eks-terraform-pipeline/hello
+  repository: ""
+  # The commit SHA. ECR tags are immutable, so a tag names one exact build.
+  tag: ""
+
+serviceAccount:
+  # Must match app_service_account in infra/cluster. The IAM role's trust
+  # policy accepts exactly this namespace and name.
+  name: hello
+  # IAM role the pods assume through IRSA. Set by the deploy workflow.
+  roleArn: ""
+
+aws:
+  region: us-east-1
+
+greeting:
+  # SSM parameter the app reads at startup. Set by the deploy workflow.
+  ssmParameter: ""
+
+# Memory limit equals the request: memory cannot be throttled, only killed,
+# so the pod gets exactly what the scheduler reserved for it. CPU can burst
+# above the request up to the limit, which keeps JVM startup quick.
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# Shutdown timing. These two and spring.lifecycle.timeout-per-shutdown-phase
+# (20s, in the app) must satisfy: preStop sleep + 20 < grace period.
+# The walkthrough is in templates/deployment.yaml.
+preStopSleepSeconds: 5
+terminationGracePeriodSeconds: 30

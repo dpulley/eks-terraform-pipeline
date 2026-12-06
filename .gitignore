@@ -1,0 +1,39 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Real variable values (email, GitHub owner) stay local. Copy
+# infra/bootstrap/terraform.tfvars.example to start. The cluster stack needs
+# no tfvars file, because every variable there has a default.
+*.tfvars
+*.tfvars.json
+
+# Java / Maven
+app/target/
+
+# Rendered manifests from local helm template runs
+rendered/
+
+# Credentials and cluster config never belong here
+kubeconfig*
+.env
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

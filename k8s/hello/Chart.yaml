@@ -1,0 +1,8 @@
+apiVersion: v2
+name: hello
+description: The sample Spring Boot service for eks-terraform-pipeline.
+type: application
+version: 0.1.0
+# The image tag is the commit SHA, set at deploy time. This only labels the
+# chart's own idea of the app version.
+appVersion: "1.0.0"

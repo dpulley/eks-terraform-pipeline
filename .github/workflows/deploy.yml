@@ -1,0 +1,110 @@
+name: deploy
+
+# Manual only. The cluster exists for about an hour at a time (apply, test,
+# destroy), so deploying on every merge would fail whenever it is down. CI has
+# already built and pushed the image; this ships that same image.
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Commit SHA of an image CI already pushed. Leave empty to deploy the commit this run starts from.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+# One deploy at a time. A second one waits instead of racing the first.
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+env:
+  PROJECT: eks-terraform-pipeline
+  ECR_REPOSITORY: eks-terraform-pipeline/hello
+  NAMESPACE: hello
+  RELEASE: hello
+  HELM_VERSION: v4.3.2
+
+jobs:
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-24.04
+    # The deploy role trusts only jobs that run in this environment. Limit
+    # the environment to the main branch in the repo settings (README, step 2).
+    environment: dev
+    timeout-minutes: 15
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      # Fail in seconds with a clear message, rather than after a 5-minute
+      # Helm timeout with pods stuck in ImagePullBackOff.
+      - name: Check the image exists in ECR
+        run: |
+          if [[ ! "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "image_tag must be a full 40-character commit SHA, got: $IMAGE_TAG"
+            exit 1
+          fi
+          aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$IMAGE_TAG" \
+            --query 'imageDetails[0].imagePushedAt' --output text
+
+      - name: Point kubectl at the cluster
+        run: aws eks update-kubeconfig --name "$PROJECT" --region "$AWS_REGION"
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      # --wait holds until the new pods pass their readiness probes.
+      # --rollback-on-failure puts the previous release back if they do not
+      # within the timeout, so a bad image or broken IRSA wiring never stays
+      # deployed.
+      - name: Deploy with Helm
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          helm upgrade "$RELEASE" k8s/hello \
+            --install \
+            --namespace "$NAMESPACE" \
+            --set image.repository="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY" \
+            --set image.tag="$IMAGE_TAG" \
+            --set serviceAccount.roleArn="arn:aws:iam::$ACCOUNT_ID:role/$PROJECT-app" \
+            --set aws.region="$AWS_REGION" \
+            --set greeting.ssmParameter="/$PROJECT/greeting" \
+            --wait \
+            --timeout 5m \
+            --rollback-on-failure
+
+      # Calls the service through the Kubernetes API (no load balancer exists)
+      # and checks that the greeting came from SSM. That one field proves the
+      # whole IRSA chain worked from inside a pod.
+      - name: Smoke test
+        run: |
+          kubectl --namespace "$NAMESPACE" port-forward "service/$RELEASE" 8080:80 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid"' EXIT
+
+          for attempt in $(seq 1 10); do
+            if curl --silent --fail http://localhost:8080/greeting > greeting.json; then
+              break
+            fi
+            echo "Attempt $attempt: service not reachable yet"
+            sleep 2
+          done
+
+          cat greeting.json
+          jq --exit-status '.source == "ssm"' greeting.json

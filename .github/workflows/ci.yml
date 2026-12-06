@@ -1,0 +1,231 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Every job starts read-only. Jobs that call AWS add id-token: write, which
+# lets them request the OIDC token they trade for a role session.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Drop superseded pull request runs. Never cancel a run on main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ECR_REPOSITORY: eks-terraform-pipeline/hello
+  TERRAFORM_VERSION: 1.17.3
+  TFLINT_VERSION: v0.66.0
+  HELM_VERSION: v4.3.2
+  KUBERNETES_VERSION: 1.37.0
+
+# Third-party actions are pinned to a full commit SHA, with the release tag in
+# a comment. A tag can be moved to point at different code; a SHA cannot.
+# Dependabot keeps the pins current (.github/dependabot.yml).
+
+jobs:
+  app:
+    name: App build and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: mvn verify
+        working-directory: app
+        run: mvn -B -ntp verify
+
+  lint:
+    name: Lint workflows, Dockerfile, and Helm chart
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.15.1 < app/Dockerfile
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: helm lint
+        run: helm lint k8s/hello --strict --values k8s/hello/ci/test-values.yaml
+
+      # Render the chart and check every object against the Kubernetes API
+      # schema for the cluster's version. Catches misspelled or misplaced
+      # fields that helm lint lets through.
+      - name: kubeconform
+        run: |
+          helm template hello k8s/hello --namespace hello --values k8s/hello/ci/test-values.yaml --output-dir rendered
+          docker run --rm -v "$PWD:/work" -w /work ghcr.io/yannh/kubeconform:v0.8.0 \
+            -strict -summary -kubernetes-version "$KUBERNETES_VERSION" \
+            rendered k8s/namespace.yaml
+
+  terraform:
+    name: Terraform fmt, validate, and tflint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      # No AWS credentials here: -backend=false skips the S3 backend, and
+      # validate checks the code without calling any API.
+      - name: terraform validate
+        run: |
+          for stack in infra/bootstrap infra/cluster; do
+            terraform -chdir="$stack" init -backend=false -input=false
+            terraform -chdir="$stack" validate
+          done
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        env:
+          # tflint --init downloads the AWS ruleset from GitHub releases.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+  plan:
+    name: Terraform plan (cluster stack)
+    needs: terraform
+    # Plan needs AWS credentials. Skip it until the bootstrap stack is applied
+    # and the repo variables exist (README, step 2). Also skip it for pull
+    # requests that GitHub gives no secrets or OIDC token: forks, and
+    # Dependabot's update PRs.
+    if: >-
+      vars.AWS_REGION != '' &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/cluster
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          # The repo is public, so its Actions logs are too.
+          mask-aws-account-id: true
+
+      - name: terraform init
+        run: terraform init -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$TF_VAR_region"
+
+      # -lock=false: the plan role can only read state, and a CI plan should
+      # never hold a lock that blocks an apply from a workstation.
+      # pipefail: a step with no shell set runs under bash -e alone. Without
+      # it, a failed plan piped into tee would still pass, because tee exits 0.
+      - name: terraform plan
+        run: |
+          set -o pipefail
+          terraform plan -lock=false -no-color | tee plan.txt
+
+      - name: Add the plan to the run summary
+        run: |
+          {
+            echo "### terraform plan: infra/cluster"
+            echo '```'
+            cat plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: Build image, push to ECR from main
+    needs: [app, lint]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Push only from main, and only once the AWS side exists. Pull requests
+      # still build the image, so a broken Dockerfile fails before merge. The
+      # push role's trust policy rejects anything but main regardless.
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_REGION != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Configure AWS credentials
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Log in to ECR
+        if: env.PUSH == 'true'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      # Tags are immutable, so pushing the same commit twice would fail. This
+      # makes a re-run of the workflow succeed instead of tripping over its
+      # own earlier push.
+      - name: Check whether this commit's image already exists
+        if: env.PUSH == 'true'
+        id: existing
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$GITHUB_SHA" > /dev/null 2>&1; then
+            echo "Image $GITHUB_SHA is already in ECR. Skipping the build."
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, and push from main
+        if: steps.existing.outputs.found != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: app
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.PUSH == 'true' && format('{0}/{1}:{2}', steps.ecr.outputs.registry, env.ECR_REPOSITORY, github.sha) || format('{0}:{1}', env.ECR_REPOSITORY, github.sha) }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

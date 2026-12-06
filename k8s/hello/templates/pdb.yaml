@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "hello.labels" . | nindent 4 }}
+spec:
+  # Voluntary disruptions (a node drain during a node group update, for
+  # example) may evict only one replica at a time.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "hello.selectorLabels" . | nindent 6 }}

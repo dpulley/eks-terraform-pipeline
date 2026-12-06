@@ -1,0 +1,9 @@
+# Placeholder values so `helm lint` and kubeconform can render the chart in
+# CI. 123456789012 is the example account ID AWS uses in its documentation.
+image:
+  repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/eks-terraform-pipeline/hello
+  tag: 0123456789abcdef0123456789abcdef01234567
+serviceAccount:
+  roleArn: arn:aws:iam::123456789012:role/eks-terraform-pipeline-app
+greeting:
+  ssmParameter: /eks-terraform-pipeline/greeting
