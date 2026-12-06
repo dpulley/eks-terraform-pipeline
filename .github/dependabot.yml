@@ -23,6 +23,17 @@ updates:
     directory: /app
     schedule:
       interval: monthly
+    # Digest updates only. The build image's tag carries its JDK version,
+    # and Dependabot reads a newer JDK as a newer version. Its first PR here
+    # swapped maven 3.9.16-eclipse-temurin-21 for 3.10.0-eclipse-temurin-27,
+    # a JDK 27 build for a Java 21 runtime. The JDK changes on purpose, in
+    # both stages at once, so tags move by hand.
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
 
   - package-ecosystem: terraform
     directories:
