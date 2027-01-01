@@ -17,7 +17,7 @@ RUN mvn -B -ntp package -DskipTests
 
 # Runtime stage: distroless. No shell, no package manager, and a non-root
 # user (uid 65532) baked into the :nonroot tag.
-FROM gcr.io/distroless/java21-debian13:nonroot@sha256:128bd878463537eef7771b50fecf68faace9089f654a2d233f1c4f344e6817d9
+FROM gcr.io/distroless/java21-debian13:nonroot@sha256:249e69f52732caa6fe4d316fbad209a624ca9652f9c3f61a0dfc91105bdee0e3
 COPY --from=build /src/target/hello.jar /app/hello.jar
 EXPOSE 8080
 
